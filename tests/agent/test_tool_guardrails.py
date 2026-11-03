@@ -556,6 +556,7 @@ def test_execute_code_replay_streak_notice_fires_on_warn_only_desktop_config():
     assert controller.halt_decision is None, "warn-only surfaces must not halt"
 
 
+
 @pytest.mark.parametrize("prior_ordinary_failures", [0, 2])
 @pytest.mark.parametrize("result,throttled", [
     (json.dumps({"error": "Slack API error: ratelimited. Retry after 1 seconds."}), True),
@@ -580,3 +581,37 @@ def test_rate_limited_retry_is_not_a_replay_but_stays_bounded(result, throttled,
             break
     else:
         raise AssertionError("a permanently failing endpoint must still halt or block")
+
+
+
+def test_rising_counter_guardrail_refusals_form_one_streak():
+    """Issue #141633: refusal bodies embed a rising counter (``already_searched``), so
+    hashing them as-is makes every refusal look like fresh output and the identical-call
+    streak never starts. All refusals must hash as one canonical non-result, so the
+    guardrail's identical-call streak actually escalates."""
+    config = ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=5)
+    controller = ToolCallGuardrailController(config)
+    args = {"pattern": "x"}
+    steers = []
+    for count in range(4, 12):
+        decision = controller.before_call("search_files", args)
+        assert decision.action != "block", "the guardrail must steer, not hard-block"
+        result = json.dumps({"error": f"BLOCKED: You have run this exact search {count} times in a row.",
+                             "already_searched": count, "guardrail_refusal": True})
+        controller.after_call("search_files", args, result)
+        observation = controller.observe_call("search_files", args, result)
+        if observation.steer is not None:
+            steers.append(observation.steer.code)
+    assert steers, "repeated refusals with a rising counter must still form one identical-call streak"
+
+
+def test_guardrail_refusals_of_different_calls_do_not_share_a_streak():
+    config = ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=5)
+    controller = ToolCallGuardrailController(config)
+    for count in range(8):
+        result = json.dumps({"error": f"BLOCKED: {count}", "already_searched": count,
+                             "guardrail_refusal": True})
+        controller.after_call("search_files", {"pattern": f"p{count}"}, result)
+        observation = controller.observe_call("search_files", {"pattern": f"p{count}"}, result)
+        assert observation.steer is None, "different calls must not share one streak"
+

@@ -561,23 +561,20 @@ def _is_retryable_connect_error(exc: Exception) -> bool:
 
     ``httpx.PoolTimeout`` is the important addition: the abandoned init task (the reconnect ladder
     cancels and abandons it, so the shielded httpx request keeps its pool slot) eventually fills
-    the pool, and from then on every request waits for a free slot instead of failing fast. The
-    adapter layer already treats a pool timeout as safe to retry
-    (``TelegramAdapter._looks_like_pool_timeout``), so the transport layer must agree with it —
-    otherwise the pool is never rebuilt and the gateway cannot recover on its own.
+    the pool, and from then on every request waits for a free slot instead of failing fast.
 
-    ``httpx.ReadTimeout`` / ``httpx.ReadError`` / ``httpx.RemoteProtocolError`` cover the other
-    half-open-socket case: the peer accepted the TCP connection and then went silent, so the
-    request hangs until the attempt budget expires without ever raising a connect error.
+    The pool timeout is classified retryable because PTB guarantees the request was NOT sent
+    (upstream's own rule, ``TelegramAdapter._looks_like_pool_timeout``: "Request was *not* sent",
+    so re-sending cannot duplicate) — it is upstream's UNSENT class. A READ / WRITE timeout or a
+    read error is deliberately NOT retryable here: upstream classifies those as LOST ("the request
+    left and no readable answer came back"), so the message may already be in the chat and the
+    adapter must never silently resend it. Only the connect failures and the never-sent pool
+    timeout reset the pool and walk the next path.
     """
     return isinstance(exc, (
         httpx.ConnectTimeout,
         httpx.ConnectError,
         httpx.PoolTimeout,
-        httpx.ReadTimeout,
-        httpx.WriteTimeout,
-        httpx.ReadError,
-        httpx.RemoteProtocolError,
     ))
 
 

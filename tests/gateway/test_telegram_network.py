@@ -607,13 +607,22 @@ class TestRetryableConnectError:
         httpx.ConnectTimeout("connect timed out"),
         httpx.ConnectError("connect error"),
         httpx.PoolTimeout("connection pool is full"),
+    ])
+    def test_never_sent_transport_failures_are_retryable(self, exc):
+        """Connect failures and the pool timeout mean the request never left, so the
+        pool is discarded and the next path is tried."""
+        assert tnet._is_retryable_connect_error(exc) is True
+
+    @pytest.mark.parametrize("exc", [
         httpx.ReadTimeout("read timed out"),
         httpx.WriteTimeout("write timed out"),
         httpx.ReadError("read error"),
         httpx.RemoteProtocolError("server disconnected"),
     ])
-    def test_transport_level_failures_are_retryable(self, exc):
-        assert tnet._is_retryable_connect_error(exc) is True
+    def test_maybe_delivered_transport_failures_are_not_retryable(self, exc):
+        """A read/write failure means the request MAY already be in the chat (upstream's
+        LOST class), so the transport must re-raise it instead of walking the next path."""
+        assert tnet._is_retryable_connect_error(exc) is False
 
     def test_non_transport_errors_are_not_retryable(self):
         assert tnet._is_retryable_connect_error(ValueError("not a transport error")) is False
@@ -662,9 +671,10 @@ class TestPoolTimeoutRecovery:
         assert transport._sticky_ip == "149.154.167.220", "sticky IP was not moved off the failed path"
 
     @pytest.mark.asyncio
-    async def test_read_timeout_recovers_instead_of_wedging(self, monkeypatch):
+    async def test_read_timeout_is_reraised_and_never_walks_the_next_path(self, monkeypatch):
         """A half-open socket (peer accepted TCP then went silent) surfaces as a read
-        timeout, never as a connect error — it must be recoverable too."""
+        timeout: the request MAY have been delivered, so the transport re-raises it and
+        does not silently try another IP (which would duplicate the message)."""
         calls = []
         behavior = {
             "149.154.166.110": httpx.ReadTimeout("peer went silent"),
@@ -673,7 +683,7 @@ class TestPoolTimeoutRecovery:
         monkeypatch.setattr(tnet.httpx, "AsyncHTTPTransport", _fake_transport_factory(calls, behavior))
 
         transport = tnet.TelegramFallbackTransport(["149.154.166.110", "149.154.167.220"])
-        resp = await transport.handle_async_request(_telegram_request())
+        with pytest.raises(httpx.ReadTimeout):
+            await transport.handle_async_request(_telegram_request())
 
-        assert resp.status_code == 200
-        assert transport._sticky_ip == "149.154.167.220"
+        assert [c["url_host"] for c in calls] == ["149.154.166.110"], "a maybe-delivered request must not be replayed"
