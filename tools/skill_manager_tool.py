@@ -24,6 +24,7 @@ from utils import atomic_write_text, is_truthy_value
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
+    get_skill_desc_limit,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
@@ -167,16 +168,39 @@ def _validate_frontmatter(content: str, *, new_skill: bool = False) -> Optional[
     desc = str(parsed["description"])
     if len(desc) > MAX_DESCRIPTION_LENGTH:
         return f"Description exceeds {MAX_DESCRIPTION_LENGTH} characters."
-    if new_skill and len(desc.strip().strip("'\"")) > SKILL_PROMPT_DESC_LIMIT:
+    if new_skill and len(desc.strip().strip("'\"")) > get_skill_desc_limit():
+        limit = get_skill_desc_limit()
         return (
             f"Description is {len(desc.strip())} chars — new skills must fit the "
-            f"{SKILL_PROMPT_DESC_LIMIT}-char system-prompt budget (one sentence, trigger first, "
+            f"{limit}-char system-prompt budget (one sentence, trigger first, "
             f"ends with a period). The skill index truncates longer descriptions to "
-            f"{SKILL_PROMPT_DESC_LIMIT - 3} chars + '...', destroying the routing signal. "
+            f"{limit - 3} chars + '...', destroying the routing signal. "
             f"Move detail into the skill body.")
     if not content[end_match.end() + 3:].strip():
         return "SKILL.md must have content after the frontmatter (instructions, procedures, etc.)."
     return None
+
+
+def _description_of(content: str) -> str:
+    """The description value of a SKILL.md body, stripped of surrounding quotes."""
+    fm, _ = _parse_frontmatter(content)
+    desc = str((fm or {}).get("description", "") or "").strip()
+    return desc.strip("'\"")
+
+
+def _description_budget_error(content: str, before: Optional[str] = None) -> Optional[str]:
+    """A description written by this call (a create, or an edit/patch that changes it from the one in
+    ``before``) must fit get_skill_desc_limit(), the width the skill index shows. An unchanged legacy
+    over-limit description stays editable: a body patch must not be blocked by an old frontmatter."""
+    desc = _description_of(content) or ""
+    limit = get_skill_desc_limit()
+    if len(desc) <= limit or (before is not None and desc == _description_of(before)):
+        return None
+    return (
+        f"Description is {len(desc)} chars; a skill description must fit the "
+        f"{limit}-char skill index (one sentence, trigger first, ends with a "
+        f"period, without repeating the category name). The index clips anything longer. "
+        f"Move detail into the skill body.")
 
 
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
@@ -416,10 +440,11 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
 
 def _add_description_prompt_preview(result: dict[str, Any], content: str) -> dict[str, Any]:
     fm, _ = _parse_frontmatter(content)
-    if is_skill_description_truncated_for_prompt(fm):
+    limit = get_skill_desc_limit()
+    if is_skill_description_truncated_for_prompt(fm, limit=limit):
         result["system_prompt_preview"] = (
-            f"System prompt will show: \"{extract_skill_description(fm)}\" — keep the trigger "
-            f"self-contained in the first {SKILL_PROMPT_DESC_LIMIT - 3} chars.")
+            f"System prompt will show: \"{extract_skill_description(fm, limit=limit)}\" — keep the trigger "
+            f"self-contained in the first {limit - 3} chars.")
     return result
 
 
@@ -496,6 +521,14 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
     if err := _validate_frontmatter(content) or _validate_content_size(content):
         return _err(err)
     skill_dir, guard = _locate_for_write(name, "edit")
+    if not guard:
+        before = None
+        try:
+            before = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig")
+        except OSError:
+            before = None
+        if err := _description_budget_error(content, before):
+            return _err(err)
     # SKILL.md always exists here (_find_skill requires it), so a blocked scan restores it.
     if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content):
         return guard
@@ -544,6 +577,8 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
         return _err(err)
     if not file_path and (err := _validate_frontmatter(new_content)):
         return _err(f"Patch would break SKILL.md structure: {err}")
+    if not file_path and (err := _description_budget_error(new_content, content)):
+        return _err(err)
     if guard := _guarded_write(name, skill_dir, target, "patch", target_label, new_content):
         return guard
     result = {
@@ -819,7 +854,7 @@ def skill_manage(
 
 # --- OpenAI Function-Calling Schema -------------------------------------------
 
-def _skill_manage_description() -> str:
+def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
     return (
         "Create, update, or delete skills — your procedural memory for "
         "recurring task types. The call is an operations array (a single "
@@ -829,13 +864,22 @@ def _skill_manage_description() -> str:
         "ops), patch (targeted old_string/new_string fix — preferred; "
         "content alone REPLACES the whole file, read it via skill_view() "
         "first), write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. Keep "
-        "the description's first 57 chars a self-contained trigger: 'Use "
-        "when <trigger>. <one-line behavior>.' Write lessons, not logs: "
+        "op only). Existing skills are modified wherever they live. Description: max "
+        f"{desc_limit} chars, 'Use when <trigger>. <one-line behavior>.', never the category name "
+        "(the index shows it). Keep the description's first "
+        f"{desc_limit - 3} chars a self-contained trigger: "
+        "'Use when <trigger>. <one-line behavior>.' Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
         "rule per lesson, references/ named by topic (extend before adding). "
         "skill_view() shows format conventions."
     )
+
+
+def _skill_manage_schema_overrides() -> dict | None:
+    """The description's char budget follows the active profile's skills.index_desc_limit. The default
+    width keeps the static schema bytes, so an unconfigured install's tools[] never changes."""
+    limit = get_skill_desc_limit()
+    return None if limit == SKILL_PROMPT_DESC_LIMIT else {"description": _skill_manage_description(limit)}
 
 
 _NAME = {"type": "string"}
@@ -924,5 +968,6 @@ from tools.registry import registry, tool_error
 
 registry.register(
     name="skill_manage", toolset="skills", schema=SKILL_MANAGE_SCHEMA, emoji="📝",
+    dynamic_schema_overrides=_skill_manage_schema_overrides,
     handler=lambda args, **kw: _skill_manage_from(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")))

@@ -192,7 +192,7 @@ def skill_matches_apps(frontmatter: dict[str, Any]) -> bool:
     return True
 
 
-_RAW_CONFIG_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
+_RAW_CONFIG_CACHE: dict[tuple[str, int, int, int, int], tuple[str, dict[str, Any]]] = {}
 # A multiplexed watcher rotates through up to ~32 published profile/project scopes plus
 # the ambient one (#141610), so a miss must not drop the whole cache — only a stale
 # signature entry. The bound retires entries a config's own edits leave behind.
@@ -217,9 +217,26 @@ def _config_cache_key(config_path: Path) -> Optional[tuple[str, int, int, int, i
         return None
 
 
+def _parse_raw_config(text: str, config_path: Path) -> Optional[dict[str, Any]]:
+    """Parse config.yaml text into a mapping; None when it is unreadable or not a mapping."""
+    try:
+        parsed = yaml_load(text)
+    except Exception as e:
+        logger.debug("Could not read skill config %s: %s", config_path, e)
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _load_raw_config() -> dict[str, Any]:
-    """Read config.yaml with an mtime+size keyed cache (no hermes_cli.config import)."""
+    """Read config.yaml with a signature-keyed cache (no hermes_cli.config import).
+
+    A stat signature alone cannot prove the file is unchanged: a rewrite that lands in the same
+    filesystem tick and keeps the byte size leaves mtime+size+inode+ctime identical (see
+    utils.mtime_is_racy), so the cached parse would be served stale forever. While the signature
+    is racily clean the file's bytes are compared before the cached parse is reused.
+    """
     from agent.safe_worker_policy import worker_config_snapshot
+    from utils import mtime_is_racy
 
     snapshot = worker_config_snapshot()
     if snapshot is not None:
@@ -231,17 +248,32 @@ def _load_raw_config() -> dict[str, Any]:
     with _RAW_CONFIG_CACHE_LOCK:
         cached = _RAW_CONFIG_CACHE.get(cache_key) if cache_key is not None else None
     if cached is not None:
-        return cached
+        cached_text, cached_parsed = cached
+        if cache_key is None or not mtime_is_racy(cache_key[1]):
+            return cached_parsed
+        try:
+            current = config_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return cached_parsed
+        if current == cached_text:
+            return cached_parsed
+        parsed = _parse_raw_config(current, config_path)
+        if parsed is None:
+            return cached_parsed
+        with _RAW_CONFIG_CACHE_LOCK:
+            _RAW_CONFIG_CACHE[cache_key] = (current, parsed)
+        return parsed
     try:
-        parsed = yaml_load(config_path.read_text(encoding="utf-8-sig"))
-    except Exception as e:
+        text = config_path.read_text(encoding="utf-8-sig")
+    except OSError as e:
         logger.debug("Could not read skill config %s: %s", config_path, e)
         return {}
-    if not isinstance(parsed, dict):
+    parsed = _parse_raw_config(text, config_path)
+    if parsed is None:
         return {}
     if cache_key is not None:
         with _RAW_CONFIG_CACHE_LOCK:
-            _RAW_CONFIG_CACHE[cache_key] = parsed
+            _RAW_CONFIG_CACHE[cache_key] = (text, parsed)
             while len(_RAW_CONFIG_CACHE) > _RAW_CONFIG_CACHE_MAX:
                 _RAW_CONFIG_CACHE.pop(next(iter(_RAW_CONFIG_CACHE)))
     return parsed
@@ -836,7 +868,25 @@ def resolve_skill_config_values(config_vars: list[dict[str, Any]]) -> dict[str, 
     return resolved
 
 
+# Default max description chars shown per row of the system-prompt skill index. A profile can raise
+# its own index width with skills.index_desc_limit; skill_manage then accepts descriptions up to it.
 SKILL_PROMPT_DESC_LIMIT = 60
+# Frontmatter descriptions are capped at 1024 (tools/skill_manager_tool.py::MAX_DESCRIPTION_LENGTH).
+_SKILL_PROMPT_DESC_LIMIT_MAX = 1024
+
+
+def get_skill_desc_limit() -> int:
+    """skills.index_desc_limit from the active profile's config.yaml, clamped to 60..1024; 60 when unset
+    or not an integer. Read per call so each served profile gets its own width."""
+    val = _skills_cfg_get("index_desc_limit")
+    if isinstance(val, str):
+        try:  # str.isdigit() accepts "²" and int() refuses >4300 digits: parse, never pre-check
+            val = int(val.strip())
+        except ValueError:
+            return SKILL_PROMPT_DESC_LIMIT
+    if not isinstance(val, int) or isinstance(val, bool):
+        return SKILL_PROMPT_DESC_LIMIT
+    return max(SKILL_PROMPT_DESC_LIMIT, min(val, _SKILL_PROMPT_DESC_LIMIT_MAX))
 
 
 def _normalize_skill_description(frontmatter: dict[str, Any]) -> str:
@@ -845,15 +895,21 @@ def _normalize_skill_description(frontmatter: dict[str, Any]) -> str:
     return str(raw_desc).strip().strip("'\"") if raw_desc else ""
 
 
-def extract_skill_description(frontmatter: dict[str, Any]) -> str:
-    """Extract a system-prompt-length description from parsed frontmatter."""
+def extract_skill_description(frontmatter: dict[str, Any], limit: int | None = None) -> str:
+    """Extract a system-prompt-length description from parsed frontmatter.
+
+    ``limit`` defaults to the profile's skills.index_desc_limit; a description at most
+    ``limit`` chars is shown whole, a longer one is cut to ``limit - 3`` chars + "...".
+    """
     desc = _normalize_skill_description(frontmatter)
-    return desc[:SKILL_PROMPT_DESC_LIMIT - 3] + "..." if len(desc) > SKILL_PROMPT_DESC_LIMIT else desc
+    max_len = limit if limit is not None else get_skill_desc_limit()
+    return desc[:max_len - 3] + "..." if len(desc) > max_len else desc
 
 
-def is_skill_description_truncated_for_prompt(frontmatter: dict[str, Any]) -> bool:
+def is_skill_description_truncated_for_prompt(frontmatter: dict[str, Any], limit: int | None = None) -> bool:
     """True when the description will be truncated in the system prompt skill index."""
-    return len(_normalize_skill_description(frontmatter)) > SKILL_PROMPT_DESC_LIMIT
+    max_len = limit if limit is not None else get_skill_desc_limit()
+    return len(_normalize_skill_description(frontmatter)) > max_len
 
 
 def iter_skill_index_files(skills_dir: Path, filename: str):
