@@ -34,9 +34,10 @@ def test_custom_route_never_sends_effort_none(reasoning_config):
     import providers
 
     profile = providers.get_provider_profile("custom")
-    _, top = profile.build_api_kwargs_extras(
-        reasoning_config=reasoning_config, model="MiniMax-M3.1-Flash", base_url="https://api.minimaxi.com/v1")
-    assert top == {"reasoning_effort": "low"}
+    for model in ("MiniMax-M3.1-Flash", "MiniMax-M4"):
+        _, top = profile.build_api_kwargs_extras(
+            reasoning_config=reasoning_config, model=model, base_url="https://api.minimaxi.com/v1")
+        assert top == {"reasoning_effort": "low"}, model
     _, top = profile.build_api_kwargs_extras(
         reasoning_config=reasoning_config, model="MiniMax-M3", base_url="https://api.minimaxi.com/v1")
     assert top == {"reasoning_effort": "none"}
