@@ -38,6 +38,7 @@ import {
   buildPollPayload,
   createReconnectScheduler,
   createVersionResolver,
+  fetchLatestBaileysVersionRobust,
   installConsoleStamps,
   buildLocationPayload,
   buildTextSendPayload,
@@ -386,7 +387,7 @@ function emitPairEvent(event) {
 }
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
-const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
+const getWAVersion = createVersionResolver(fetchLatestBaileysVersionRobust);
 
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);

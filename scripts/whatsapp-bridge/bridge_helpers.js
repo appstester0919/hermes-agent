@@ -754,3 +754,52 @@ export function installConsoleStamps(target = console) {
 export function writeJsonLine(payload, stream = process.stdout) {
   stream.write(`${JSON.stringify(payload)}\n`);
 }
+
+/**
+ * Resolve the WhatsApp Web client version Baileys must present.
+ *
+ * `fetchLatestBaileysVersion` in Baileys hardcodes a single upstream path
+ * (`src/Defaults/index.ts`). Baileys moved to a monorepo
+ * (`packages/baileys/src/Defaults/index.ts`), so that URL now 404s. Baileys'
+ * helper swallows the failure and silently returns its BUNDLED default version
+ * — months stale. WhatsApp rejects a stale client version at the WebSocket
+ * handshake with HTTP 405, which surfaces as an endless reconnect loop with no
+ * QR code and no obvious error.
+ *
+ * So: try every known upstream location, and if all of them fail fall back to a
+ * pinned recent version rather than the stale bundle default.
+ */
+const WA_VERSION_URLS = [
+  'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/index.ts',
+  'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/index.ts',
+];
+
+// Pinned fallback: a recent WhatsApp Web version. Bump when upstream moves again.
+export const PINNED_WA_VERSION = [2, 3000, 1056491763];
+
+export function parseBaileysVersionText(text) {
+  const match = text.match(/const version = \[(\d+),\s*(\d+),\s*(\d+)\]/);
+  if (!match) return null;
+  return [parseInt(match[1], 10), parseInt(match[2], 10), parseInt(match[3], 10)];
+}
+
+export async function fetchLatestBaileysVersionRobust({ timeoutMs = 15000 } = {}) {
+  // Each candidate gets its OWN timeout. A shared AbortController would let a
+  // hanging first URL abort the second one and push us straight to the pinned
+  // fallback, which is exactly the silent-staleness we are trying to remove.
+  for (const url of WA_VERSION_URLS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) continue;
+      const version = parseBaileysVersionText(await res.text());
+      if (version) return { version, isLatest: true, source: url };
+    } catch {
+      // try the next candidate
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { version: PINNED_WA_VERSION, isLatest: false, source: 'pinned-fallback' };
+}
