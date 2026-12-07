@@ -30,7 +30,8 @@ class MiniMaxProfile(ProviderProfile):
         if not _is_minimax_global_openai_base_url(base_url) or name not in {"minimax-m3", "minimax-m4", "minimax-m3.1-flash"}:
             return {}, {}
         extra_body: dict[str, Any] = {"reasoning_split": True}
-        # M4 and M3.1-Flash always think and 400s on ``disabled``; only M3 may disable thinking.
+        # M4 / M3.1-Flash reject ``thinking: {"type": "disabled"}`` (they always think); they get
+        # ``adaptive`` instead. Only M3 may actually disable thinking.
         if name == "minimax-m3" and isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False:
             extra_body["thinking"] = {"type": "disabled"}
         elif reasoning_config is not None:
