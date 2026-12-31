@@ -16,6 +16,9 @@ _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 # demoted delegation result whose STATUS/ARTIFACTS are only in the archive reads like a
 # task that never finished. This head keeps the summary lines in context for free.
 _LEAN_TAIL_STUB_HEAD_CHARS = 300
+# The secret scan reads the collapsed result BEFORE the head slice, so a token that starts inside the
+# 300-char head and runs past the boundary is seen whole rather than truncated out of its shape.
+_LEAN_TAIL_STUB_HEAD_CHECK_CHARS = 600
 # Only a delegation receipt earns a head: its STATUS/ARTIFACTS lines are a small structured summary.
 # terminal / read_file / web_* results are where secrets and bulk output live, so their stubs keep the
 # archive pointer and nothing of the body text.
@@ -29,10 +32,19 @@ _LEAN_TAIL_SECRET_RE = re.compile(
     r"PRIVATE KEY"
     r"|AKIA[0-9A-Z]{16}"
     r"|sk-[A-Za-z0-9]{8,}"
+    r"|\b\d{8,10}:[A-Za-z0-9_-]{35}\b"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|ghp_[A-Za-z0-9]{10,}"
+    r"|gh[ous]_[A-Za-z0-9]{20,}"
     r"|Bearer "
-    r"|(?i:api_key|secret|token|password)\s*[:=]"
-    r"|[A-Za-z0-9+/=]{65,}"
+    # A credential-like VALUE is required, so prose such as "token: 14002" or "secret: none" is not a hit.
+    r"|(?i:api_key|secret|token|password)\s*[:=]\s*\S{12,}"
+    # A long base64/hex-ish run only when it mixes letters and digits and is not a path/URL segment.
+    r"|(?<![A-Za-z0-9+/=_.-])"
+    r"(?=[A-Za-z0-9+=]*[A-Za-z])(?=[A-Za-z0-9+=]*[0-9])"
+    r"[A-Za-z0-9+=]{40,}(?![A-Za-z0-9+/=_.-])"
 )
 
 
@@ -86,14 +98,17 @@ def _stub_content_head(content: str) -> str:
     the text is truncated at :data:`_LEAN_TAIL_STUB_HEAD_CHARS`, and it is only ever a head —
     the archive remains the exact original.
 
-    The 300-char slice is checked against :data:`_LEAN_TAIL_SECRET_RE` before it is attached: a head
-    that looks like it holds a credential is replaced by :data:`_LEAN_TAIL_HEAD_OMITTED`, so a secret
-    the compaction just evicted is not kept alive in the prompt.
+    The collapsed text is checked against :data:`_LEAN_TAIL_SECRET_RE` over a window wider than the
+    300-char head (the first :data:`_LEAN_TAIL_STUB_HEAD_CHECK_CHARS` chars) BEFORE the slice is taken:
+    a token that starts inside the head and runs past the boundary is matched whole, and a head that
+    looks like it holds a credential is replaced by :data:`_LEAN_TAIL_HEAD_OMITTED`, so a secret the
+    compaction just evicted is not kept alive in the prompt.
     """
-    head = " ".join(content.split())[:_LEAN_TAIL_STUB_HEAD_CHARS].strip()
+    collapsed = " ".join(content.split())
+    head = collapsed[:_LEAN_TAIL_STUB_HEAD_CHARS].strip()
     if not head:
         return ""
-    if _LEAN_TAIL_SECRET_RE.search(head):
+    if _LEAN_TAIL_SECRET_RE.search(collapsed[:_LEAN_TAIL_STUB_HEAD_CHECK_CHARS]):
         head = _LEAN_TAIL_HEAD_OMITTED
     return f" Head: {head}"
 

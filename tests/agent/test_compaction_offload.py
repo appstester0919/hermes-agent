@@ -358,11 +358,11 @@ def test_only_delegate_task_stubs_carry_a_head(home):
     "sk-abcdefgh12345678",
     "ghp_abcdefghij1234567890",
     "Authorization: Bearer abcdef",
-    "api_key=abc123",
-    "client secret: abc123",
-    "token=abc123",
-    "password: hunter2",
-    "QUJD" * 17,  # a >64-char base64/hex run
+    "api_key=sk-abc1234567890",
+    "client secret: abc123def456",
+    "token=abc123def456",
+    "password: hunter2hunter2",
+    "QUJDREVGR0hJSktMTU5P" * 4,  # a >64-char mixed base64 run
     "0123456789abcdef" * 5,  # an 80-char hex run
 ])
 def test_a_secret_like_head_is_omitted(home, prefix):
@@ -385,6 +385,94 @@ def test_a_secret_like_head_is_omitted(home, prefix):
     assert all("Head: [head omitted: secret-like pattern]" in s for s in stubs)
     assert all(prefix not in s for s in stubs)
     assert all("rest of the receipt" not in s for s in stubs)
+
+
+@pytest.mark.parametrize("prefix", [
+    "123456789:" + "A" * 35,  # Telegram bot token
+    "AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"[:35],  # Google API key
+    "xoxb-" + "1234567890abcdef",  # Slack token
+    "github_pat_" + "A1b2C3d4E5f6G7h8I9j0",  # GitHub fine-grained PAT
+    "gho_" + "A1b2C3d4E5f6G7h8I9j0",  # GitHub OAuth token
+    "ghu_" + "A1b2C3d4E5f6G7h8I9j0",  # GitHub user-to-server token
+    "ghs_" + "A1b2C3d4E5f6G7h8I9j0",  # GitHub server-to-server token
+])
+def test_host_specific_secret_shapes_are_omitted(home, prefix):
+    """Telegram, Google, Slack and GitHub token shapes are credentials too and must not survive in a head."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    body = f"{prefix} " + "rest of the receipt " * 200
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(12):
+        msgs += _delegate_round(i, f"{body} task {i}")
+    msgs += [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs and all("Head: [head omitted: secret-like pattern]" in s for s in stubs)
+    assert all(prefix not in s for s in stubs)
+
+
+def test_a_secret_straddling_the_300_char_head_boundary_is_omitted(home):
+    """A token beginning near the end of the head is matched whole before the slice, not truncated out of shape."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    secret = "QUJDREVGR0hJSktMTU5P" * 4  # 64-char mixed base64 run
+    body = "padding " * 31 + secret + " " + "rest of the receipt " * 200
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(12):
+        msgs += _delegate_round(i, f"{body} task {i}")
+    msgs += [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs and all("Head: [head omitted: secret-like pattern]" in s for s in stubs)
+    assert all(secret[:40] not in s and "padding" not in s for s in stubs)
+
+
+@pytest.mark.parametrize("prose", ["token: 14002", "secret: none"])
+def test_prose_assignments_are_not_mistaken_for_secrets(home, prose):
+    """Ordinary receipt prose ("token: 14002", "secret: none") is not a credential and keeps its head."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    body = f"STATUS: completed\nARTIFACTS: {prose}\n" + "filler words for length " * 200
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(12):
+        msgs += _delegate_round(i, f"{body} task {i}")
+    msgs += [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs and all("Head: [head omitted" not in s for s in stubs)
+    assert any(prose in s for s in stubs)
+
+
+def test_a_long_path_in_the_result_is_not_mistaken_for_a_secret(home):
+    """The old bare base64 length rule fired on long paths and URLs; the mixed-alphabet rule must not."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    path = "/home/appstester0919/.hermes/hermes-agent/agent/context_compressor_tail.py"
+    body = f"STATUS: completed\nARTIFACTS: {path}\n" + "filler words for length " * 200
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(12):
+        msgs += _delegate_round(i, f"{body} task {i}")
+    msgs += [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs and all("Head: [head omitted" not in s for s in stubs)
+    assert any("context_compressor_tail.py" in s for s in stubs)
 
 
 def test_a_clean_delegate_head_is_the_first_300_chars(home):
