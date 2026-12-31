@@ -202,15 +202,52 @@ def _staged(subsystem: str) -> GateDecision:
                                              f"Not yet saved — {where}."))
 
 
+def _background_skill_auto_apply() -> bool:
+    """Read ``skills.background_review_auto_apply``; default ON.
+
+    A background-review skill write runs unattended in a daemon thread: there is no user
+    present to approve a staged write, so staging it means the lesson NEVER lands. That
+    failure is silent — the write reports ``success: true`` with ``staged: true`` and the
+    skill on disk simply does not contain the rule. The next session then re-derives the
+    same lesson, or re-breaks on exactly the mistake the rule was written to prevent, which
+    is indistinguishable from "the model got dumber".
+
+    Measured on 2026-12-31: 23 of 24 background-review writes sat in the queue all day. One
+    of them — written at 21:35 — said "never signal the armed state with
+    ``transform: scale()`` pulsing: the hit target moves under the finger, which makes the
+    second press miss". It was still missing 20 minutes later, so the same bug was hit
+    twice and a 60-line feature took 76 minutes.
+
+    Set the key to ``false`` to restore staging-for-approval for background skill writes.
+    """
+    try:
+        from hermes_cli.config import load_config, cfg_get
+        return _normalize_enabled(
+            cfg_get(load_config(), SKILLS, "background_review_auto_apply", default=True))
+    except Exception:
+        return True
+
+
 def evaluate_gate(subsystem: str, *, inline_summary: str = "", inline_detail: str = "") -> GateDecision:
-    """Decide what to do with a pending write: gate off → allow; gate on + skills (any origin) or
-    background → stage; gate on + memory + foreground → inline prompt when an interactive channel
-    exists, else stage. The gate only ever delays a write, never silently refuses it; ``blocked``
-    is produced only when the user actively denies the inline prompt."""
+    """Decide what to do with a pending write: gate off → allow; gate on + skills → stage,
+    except a background-review skill write which is applied directly (nobody can approve a
+    staged write, so staging it means the lesson never lands); gate on + memory + foreground
+    → inline prompt when an interactive channel exists, else stage. The gate only ever delays
+    a write, never silently refuses it; ``blocked`` is produced only when the user actively
+    denies the inline prompt."""
     if not write_approval_enabled(subsystem):
         return GateDecision(allow=True)
-    # Skills are too big to review inline; a background write runs in a daemon thread with no user.
-    if subsystem == SKILLS or current_origin() == "background_review":
+    if subsystem == SKILLS:
+        # Skills are too big to review inline → a foreground skill write stages for review.
+        # A background-review skill write cannot be reviewed by anyone, so it applies
+        # directly (config: skills.background_review_auto_apply). All the safety guards
+        # (content lock, read-before-write, delete guard) run AFTER this gate and are
+        # unaffected by it.
+        if current_origin() == "background_review" and _background_skill_auto_apply():
+            return GateDecision(allow=True)
+        return _staged(subsystem)
+    # A background write runs in a daemon thread with no user to answer an inline prompt.
+    if current_origin() == "background_review":
         return _staged(subsystem)
     granted = _prompt_inline_memory_approval(inline_summary, inline_detail)
     if granted is None:
