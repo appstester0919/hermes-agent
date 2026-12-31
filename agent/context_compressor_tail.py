@@ -10,6 +10,12 @@ from typing import Any
 # (the tool-group alignment floor otherwise keeps ~32K of tool output alive).
 _LEAN_TAIL_KEEP_TOOL_ROUNDS = 6
 _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
+# How much of a demoted result's own text the stub carries. The archived original is still
+# recoverable (the stub names it), but a stub with no content at all forces the model to
+# spend a read_file / session_search round trip to learn what it already had - and a
+# demoted delegation result whose STATUS/ARTIFACTS are only in the archive reads like a
+# task that never finished. This head keeps the summary lines in context for free.
+_LEAN_TAIL_STUB_HEAD_CHARS = 300
 
 
 # Matches what ``_lean_recovery_stub`` emits, so later passes treat a demoted row as already summarised: with a session
@@ -54,6 +60,15 @@ def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> st
         f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
     )
+
+
+def _stub_content_head(content: str) -> str:
+    """The first lines of a demoted result, kept in the stub so the model does not have to fetch the
+    archive back to know what the result said. Newlines collapse to spaces (a stub is one line),
+    the text is truncated at :data:`_LEAN_TAIL_STUB_HEAD_CHARS`, and it is only ever a head —
+    the archive remains the exact original."""
+    head = " ".join(content.split())[:_LEAN_TAIL_STUB_HEAD_CHARS].strip()
+    return f" Head: {head}" if head else ""
 
 
 def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str]:
@@ -106,7 +121,11 @@ def demote_stale_tail_tools(
         stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
         skills = skill_view_names_by_call_id(messages) if skills is None else skills
         if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
+            # A skill body is instructions, not data: its stub carries the reload marker, never a
+            # head of its text (the Skill Safety Rule exists for exactly this reason).
             stub += " " + _skill_pruned_marker(skill)
+        else:
+            stub += _stub_content_head(content)
         result[i] = _rewritten(msg, stub)
         demoted += 1
     if demoted:  # the demoted originals are saved and named like the window's prune stubs

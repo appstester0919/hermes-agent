@@ -272,6 +272,57 @@ def test_lean_tail_demotion_archives_the_demoted_originals(home):
 
 @pytest.mark.parametrize("backend, archives", [
     ("local", True), ("docker", True), ("ssh", True), ("some_plugin_backend", False)])
+def test_a_demoted_stub_keeps_a_head_of_what_the_result_said(home):
+    """The demoted row's own summary lines stay in context.
+
+    The archived original stays recoverable either way, but a delegation receipt whose STATUS and
+    ARTIFACTS only live in the archive reads like a task that never finished - and recovering it
+    costs a read_file / session_search round trip. The head keeps the fact for free.
+    """
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    msgs = _transcript(n=12, chars=3_000)
+    originals = _originals(msgs)
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs and all("Head: " in s for s in stubs)
+    # the head is a head, not a copy: the stub stays well under the pointer threshold
+    assert all(len(s) < 2_000 for s in stubs)
+    # and the archive is still the byte-exact original
+    assert _assert_pointers_name_byte_exact_originals(home, originals, demoted) == count
+
+
+def test_a_skill_view_stub_never_carries_a_head_of_the_skill_text(home):
+    """A skill body is instructions, not data: its stub keeps the reload marker and nothing else.
+
+    Re-injecting the first lines of a skill would put the agent back in the position the Skill
+    Safety Rule exists to prevent - acting on instructions it no longer holds in full.
+    """
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    msgs = _transcript(n=12, chars=3_000)
+    for m in msgs:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            fn = tc.setdefault("function", {})
+            fn["name"] = "skill_view"
+            fn["arguments"] = json.dumps({"name": "demo-skill"})
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs
+    assert not any("Head: " in s for s in stubs)
+    assert any("demo-skill" in s for s in stubs)
+
+
+@pytest.mark.parametrize("backend, archives", [
+    ("local", True), ("docker", True), ("ssh", True), ("some_plugin_backend", False)])
 def test_only_a_backend_that_can_open_archives_gets_archive_pointers(home, monkeypatch, summarizer, backend, archives):
     """The same compaction archives where the model's ``read_file`` can open ``cache/pruned`` (local, or a
     backend that mounts/syncs it) and keeps plain stubs elsewhere; either way the summarizer reads the
