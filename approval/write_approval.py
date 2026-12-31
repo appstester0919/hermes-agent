@@ -221,10 +221,19 @@ def _background_skill_auto_apply() -> bool:
     Set the key to ``false`` to restore staging-for-approval for background skill writes.
     """
     try:
+        # health: allow PLC0415 -- deliberate lazy import: hermes_cli.config pulls in the
+        # whole CLI config stack (subprocess/tempfile/yaml/hermes_yaml). approval is imported
+        # by lightweight paths, and the sibling read above (write_approval_enabled) does the
+        # same lazy read for the same reason.
         from hermes_cli.config import load_config, cfg_get
         return _normalize_enabled(
             cfg_get(load_config(), SKILLS, "background_review_auto_apply", default=True))
     except Exception:
+        # A config read failure must not break the approval gate. Default to auto-apply so
+        # the failure mode is "the lesson lands" rather than "the lesson vanishes silently".
+        logger.exception(
+            "write_approval: could not read skills.background_review_auto_apply; "
+            "defaulting to auto-apply for background skill writes")
         return True
 
 
