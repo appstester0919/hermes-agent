@@ -270,8 +270,6 @@ def test_lean_tail_demotion_archives_the_demoted_originals(home):
     assert again == demoted and len(_archived(home)) == count
 
 
-@pytest.mark.parametrize("backend, archives", [
-    ("local", True), ("docker", True), ("ssh", True), ("some_plugin_backend", False)])
 def test_a_demoted_stub_keeps_a_head_of_what_the_result_said(home):
     """The demoted row's own summary lines stay in context.
 
@@ -281,7 +279,7 @@ def test_a_demoted_stub_keeps_a_head_of_what_the_result_said(home):
     """
     from agent.context_compressor_tail import demote_stale_tail_tools
 
-    msgs = _transcript(n=12, chars=3_000)
+    msgs = _delegate_transcript()
     originals = _originals(msgs)
     demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
 
@@ -289,10 +287,155 @@ def test_a_demoted_stub_keeps_a_head_of_what_the_result_said(home):
     stubs = [m["content"] for m in demoted
              if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
     assert stubs and all("Head: " in s for s in stubs)
+    assert any("STATUS: completed task 0" in s for s in stubs)
     # the head is a head, not a copy: the stub stays well under the pointer threshold
     assert all(len(s) < 2_000 for s in stubs)
     # and the archive is still the byte-exact original
     assert _assert_pointers_name_byte_exact_originals(home, originals, demoted) == count
+
+
+def _delegate_round(i, content):
+    cid = f"call_{i}"
+    return [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": cid, "type": "function",
+         "function": {"name": "delegate_task", "arguments": json.dumps({"purpose": f"task {i}"})}}]},
+        {"role": "tool", "tool_call_id": cid, "tool_name": "delegate_task", "name": "delegate_task",
+         "content": content}]
+
+
+def _delegate_body(i, chars=3_000):
+    """A delegation receipt: structured STATUS/ARTIFACTS lines plus wordy filler (no secret-like run)."""
+    return (f"STATUS: completed task {i}\nARTIFACTS: report_{i}.md\n"
+            + "filler words for length " * (chars // 24 + 1))
+
+
+def _delegate_transcript(n=12, chars=3_000):
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(n):
+        msgs += _delegate_round(i, _delegate_body(i, chars))
+    return msgs + [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+
+def _named_round(i, content, name):
+    cid = f"call_{i}"
+    return [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": cid, "type": "function",
+         "function": {"name": name, "arguments": json.dumps({"path": f"f{i}.py"})}}]},
+        {"role": "tool", "tool_call_id": cid, "tool_name": name, "name": name, "content": content}]
+
+
+def _mixed_transcript(names, chars=3_000):
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "work"}]
+    for i, name in enumerate(names):
+        body = _delegate_body(i, chars) if name == "delegate_task" else f"line {i} " + "word " * chars
+        msgs += _named_round(i, body, name)
+    return msgs + [{"role": "assistant", "content": "done"}, {"role": "user", "content": "now summarize"}]
+
+
+def test_only_delegate_task_stubs_carry_a_head(home):
+    """A head is for a delegation receipt only: terminal/read_file/web_* are where secrets and bulk
+    output live, so their stubs keep the archive pointer and none of the body text."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    msgs = _mixed_transcript(["terminal", "read_file", "web_search", "delegate_task", "terminal", "read_file",
+                              "web_extract", "delegate_task", "read_file", "terminal", "delegate_task", "read_file"])
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    rows = [m for m in demoted if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    delegates = [m for m in rows if m.get("tool_name") == "delegate_task"]
+    others = [m for m in rows if m.get("tool_name") != "delegate_task"]
+    assert delegates and others
+    assert all("Head: " in m["content"] for m in delegates)
+    assert not any("Head: " in m["content"] for m in others)
+    assert all("STATUS: completed" not in m["content"] for m in others)
+    assert all("line " not in m["content"] for m in others)
+
+
+@pytest.mark.parametrize("prefix", [
+    "-----BEGIN PRIVATE KEY-----",
+    "AWS AKIAIOSFODNN7EXAMPLE key",
+    "sk-abcdefgh12345678",
+    "ghp_abcdefghij1234567890",
+    "Authorization: Bearer abcdef",
+    "api_key=abc123",
+    "client secret: abc123",
+    "token=abc123",
+    "password: hunter2",
+    "QUJD" * 17,  # a >64-char base64/hex run
+    "0123456789abcdef" * 5,  # an 80-char hex run
+])
+def test_a_secret_like_head_is_omitted(home, prefix):
+    """A 300-char slice that looks like it holds a credential is replaced by the omit marker, so a
+    secret the compaction just evicted is not kept alive in the prompt."""
+    from agent.context_compressor_tail import demote_stale_tail_tools
+
+    body = f"{prefix} " + "rest of the receipt " * 200
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "delegate"}]
+    for i in range(12):
+        msgs += _delegate_round(i, f"{body} task {i}")
+    msgs += [{"role": "assistant", "content": "all done"}, {"role": "user", "content": "now summarize"}]
+
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs
+    assert all("Head: [head omitted: secret-like pattern]" in s for s in stubs)
+    assert all(prefix not in s for s in stubs)
+    assert all("rest of the receipt" not in s for s in stubs)
+
+
+def test_a_clean_delegate_head_is_the_first_300_chars(home):
+    from agent.context_compressor_tail import _LEAN_TAIL_STUB_HEAD_CHARS, demote_stale_tail_tools
+
+    msgs = _delegate_transcript()
+    demoted, count = demote_stale_tail_tools(msgs, 2, "s1")
+
+    assert count
+    stubs = [m["content"] for m in demoted
+             if m.get("role") == "tool" and "output demoted at compaction" in m["content"]]
+    assert stubs
+    for stub in stubs:
+        head, _, pointer = stub.partition(" — full result: ")
+        assert head.startswith("[delegate_task output demoted at compaction")
+        head_text = head.split("Head: ", 1)[1]
+        assert 0 < len(head_text) <= _LEAN_TAIL_STUB_HEAD_CHARS
+        assert "STATUS: completed" in head_text
+        assert pointer  # the archive pointer is still attached
+
+
+def test_terminal_and_read_file_are_demoted_before_delegate_task(home, monkeypatch):
+    """Tiered order: noisy terminal/read_file dumps are demoted first, delegation receipts last, so a
+    receipt survives longest in the compacted context. Eligibility is unchanged."""
+    from agent import context_compressor_tail as tail
+
+    order: list[str] = []
+    real = tail._lean_recovery_stub
+
+    def spy(tool_name, content_len, session_id):
+        order.append(tool_name)
+        return real(tool_name, content_len, session_id)
+
+    monkeypatch.setattr(tail, "_lean_recovery_stub", spy)
+    names = ["delegate_task", "web_search", "terminal", "delegate_task", "read_file",
+             "terminal", "delegate_task", "read_file", "web_search", "terminal"] * 2
+    msgs = _mixed_transcript(names)
+    demoted, count = tail.demote_stale_tail_tools(msgs, 2, "s1")
+
+    # 20 tool rows, newest 6 rounds protected -> 14 stale candidates, all still demoted.
+    assert count == len(order) == 20 - tail._LEAN_TAIL_KEEP_TOOL_ROUNDS > 0
+    tier = {"terminal": 0, "read_file": 0, "delegate_task": 2}
+    ranks = [tier.get(name, 1) for name in order]
+    assert ranks == sorted(ranks)  # non-decreasing priority tier: first-tools, others, delegate_task last
+    stale = names[:len(order)]
+    n_first = sum(n in ("terminal", "read_file") for n in stale)
+    n_last = sum(n == "delegate_task" for n in stale)
+    assert all(name in ("terminal", "read_file") for name in order[:n_first])
+    assert [name for name in order[n_first:len(order) - n_last]] == [n for n in stale if n == "web_search"]
+    assert order[-n_last:] == ["delegate_task"] * n_last
+    assert all(isinstance(m.get("content"), str) for m in demoted)
 
 
 def test_a_skill_view_stub_never_carries_a_head_of_the_skill_text(home):

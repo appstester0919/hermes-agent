@@ -16,6 +16,24 @@ _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 # demoted delegation result whose STATUS/ARTIFACTS are only in the archive reads like a
 # task that never finished. This head keeps the summary lines in context for free.
 _LEAN_TAIL_STUB_HEAD_CHARS = 300
+# Only a delegation receipt earns a head: its STATUS/ARTIFACTS lines are a small structured summary.
+# terminal / read_file / web_* results are where secrets and bulk output live, so their stubs keep the
+# archive pointer and nothing of the body text.
+_LEAN_TAIL_STUB_HEAD_TOOLS = frozenset({"delegate_task"})
+# Demotion order: noisy file/terminal dumps go first, delegation receipts (the ones whose head matters for
+# continuity) go last, so they survive longest in the compacted context.
+_LEAN_TAIL_DEMOTE_FIRST_TOOLS = frozenset({"terminal", "read_file"})
+# A head that looks like it carries a credential is replaced by this marker, never attached.
+_LEAN_TAIL_HEAD_OMITTED = "[head omitted: secret-like pattern]"
+_LEAN_TAIL_SECRET_RE = re.compile(
+    r"PRIVATE KEY"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|sk-[A-Za-z0-9]{8,}"
+    r"|ghp_[A-Za-z0-9]{10,}"
+    r"|Bearer "
+    r"|(?i:api_key|secret|token|password)\s*[:=]"
+    r"|[A-Za-z0-9+/=]{65,}"
+)
 
 
 # Matches what ``_lean_recovery_stub`` emits, so later passes treat a demoted row as already summarised: with a session
@@ -66,9 +84,30 @@ def _stub_content_head(content: str) -> str:
     """The first lines of a demoted result, kept in the stub so the model does not have to fetch the
     archive back to know what the result said. Newlines collapse to spaces (a stub is one line),
     the text is truncated at :data:`_LEAN_TAIL_STUB_HEAD_CHARS`, and it is only ever a head —
-    the archive remains the exact original."""
+    the archive remains the exact original.
+
+    The 300-char slice is checked against :data:`_LEAN_TAIL_SECRET_RE` before it is attached: a head
+    that looks like it holds a credential is replaced by :data:`_LEAN_TAIL_HEAD_OMITTED`, so a secret
+    the compaction just evicted is not kept alive in the prompt.
+    """
     head = " ".join(content.split())[:_LEAN_TAIL_STUB_HEAD_CHARS].strip()
-    return f" Head: {head}" if head else ""
+    if not head:
+        return ""
+    if _LEAN_TAIL_SECRET_RE.search(head):
+        head = _LEAN_TAIL_HEAD_OMITTED
+    return f" Head: {head}"
+
+
+def _row_tool_name(msg: dict[str, Any], call: tuple[str, str]) -> str:
+    """The tool a result row answers: its own ``tool_name``/``name``, else the call it answers."""
+    return str(msg.get("tool_name") or msg.get("name") or call[0] or "")
+
+
+def _demotion_priority(tool_name: str) -> int:
+    """Tier of a demotable row: ``terminal``/``read_file`` first (0), ``delegate_task`` last (2), rest 1."""
+    if tool_name in _LEAN_TAIL_DEMOTE_FIRST_TOOLS:
+        return 0
+    return 2 if tool_name in _LEAN_TAIL_STUB_HEAD_TOOLS else 1
 
 
 def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str]:
@@ -92,9 +131,12 @@ def demote_stale_tail_tools(
 ) -> tuple[list[dict[str, Any]], int]:
     """Demote tail tool results older than the newest ``_LEAN_TAIL_KEEP_TOOL_ROUNDS`` rounds to recovery stubs;
     skill-marker rows untouched. A demoted ``skill_view`` body carries the canonical reload marker, as its
-    Phase-1 stub does, so the model does not act on instructions it no longer has (#32106). On the local backend
-    each demoted original is archived and its stub names the file (a failed write keeps that row whole). Returns
-    a new list (untouched rows shared, demoted copied) and the number of rows demoted."""
+    Phase-1 stub does, so the model does not act on instructions it no longer has (#32106). Only a
+    ``delegate_task`` stub carries a head of the result text (gated by :func:`_stub_content_head`); every
+    other tool keeps the archive pointer alone. Candidates are demoted terminal/read_file first and
+    delegate_task last, so a delegation receipt survives longest. On the local backend each demoted original
+    is archived and its stub names the file (a failed write keeps that row whole). Returns a new list
+    (untouched rows shared, demoted copied) and the number of rows demoted."""
     from agent.context_compressor import (
         SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _result_failure_suffix, _rewritten, _skill_pruned_marker,
     )
@@ -111,6 +153,7 @@ def demote_stale_tail_tools(
     result = list(messages)
     demoted = 0
     skills: dict[str, str] | None = None
+    candidates: list[int] = []
     for i in range(tail_start, len(messages)):
         msg = messages[i]
         content = msg.get("content")
@@ -118,16 +161,25 @@ def demote_stale_tail_tools(
             continue
         if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
             continue
-        stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
-        skills = skill_view_names_by_call_id(messages) if skills is None else skills
-        if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
-            # A skill body is instructions, not data: its stub carries the reload marker, never a
-            # head of its text (the Skill Safety Rule exists for exactly this reason).
-            stub += " " + _skill_pruned_marker(skill)
-        else:
-            stub += _stub_content_head(content)
-        result[i] = _rewritten(msg, stub)
-        demoted += 1
+        candidates.append(i)
+    if candidates:
+        from tools.results import _calls_for_rows
+
+        calls = _calls_for_rows(messages)
+        for i in sorted(candidates, key=lambda i: _demotion_priority(_row_tool_name(messages[i], calls[i]))):
+            msg = messages[i]
+            content = msg["content"]
+            tool_name = _row_tool_name(msg, calls[i])
+            stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
+            skills = skill_view_names_by_call_id(messages) if skills is None else skills
+            if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
+                # A skill body is instructions, not data: its stub carries the reload marker, never a
+                # head of its text (the Skill Safety Rule exists for exactly this reason).
+                stub += " " + _skill_pruned_marker(skill)
+            elif tool_name in _LEAN_TAIL_STUB_HEAD_TOOLS:
+                stub += _stub_content_head(content)
+            result[i] = _rewritten(msg, stub)
+            demoted += 1
     if demoted:  # the demoted originals are saved and named like the window's prune stubs
         from tools.results import archive_compaction_drops
 
